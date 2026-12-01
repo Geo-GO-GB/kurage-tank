@@ -573,7 +573,7 @@
       <svg id="ic-ui-hide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>
       <svg id="ic-ui-show" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
     </button>
-    <div id="hint">ドラッグで眺める向きを変えられます ・ クラゲをタップするとつぶやきます</div>
+    <div id="hint">ドラッグで眺める向きを変えられます ・ ホイールでズーム ・ クラゲをタップするとつぶやきます</div>
     <div id="tweet-panel" role="group" aria-label="つぶやき設定" hidden>
       <p class="tp-title">つぶやき</p>
       <div class="tp-modes" role="group" aria-label="つぶやきの出し方">
@@ -2434,16 +2434,16 @@
         document.body.classList.toggle("bl-on", blacklightOn);
       });
       /* ---- 操作ヒント：端末に合った文言＋無操作でフェードアウト ----
-         文言はポインタの種類で切り替える（タッチ端末＝スワイプ／タップ、
-         PC＝ドラッグ／クリック。どちらも実際のカメラ操作仕様に合わせた表現で、
-         ズーム操作は無いので文言には入れない）。
+         文言はポインタの種類で切り替える（タッチ端末＝スワイプ／ピンチ／タップ、
+         PC＝ドラッグ／ホイール／クリック。どちらも実際のカメラ操作仕様に
+         合わせた表現にする）。
          初期表示し、操作がある間は出し続け、最後の操作から4秒たつと
          滑らかに消える。再び操作すればすぐ戻る */
       var hintEl = document.getElementById("hint");
       var coarsePointer = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
       hintEl.textContent = coarsePointer
-        ? "スワイプで眺める向きを変えられます ・ クラゲをタップするとつぶやきます"
-        : "ドラッグで眺める向きを変えられます ・ クラゲをクリックするとつぶやきます";
+        ? "スワイプで眺める向きを変えられます ・ ピンチでズーム ・ クラゲをタップするとつぶやきます"
+        : "ドラッグで眺める向きを変えられます ・ ホイールでズーム ・ クラゲをクリックするとつぶやきます";
       var hintIdleTimer = null;
       function pokeHint() {
         hintEl.style.opacity = "1";
@@ -2456,8 +2456,16 @@
       document.addEventListener("keydown", pokeHint);
       pokeHint();
 
-      /* ---- ドラッグで眺める／タップでつぶやく ---- */
+      /* ---- ドラッグで眺める／タップでつぶやく／ホイール・ピンチでズーム ---- */
       var yaw = 0, pitch = 0.05, tYaw = 0, tPitch = 0.05, camDist = 17, pitchHome = 0.05;
+      /* ズーム：カメラ距離への倍率（1＝標準）。小さいほどクラゲに寄る。
+         目標値 zoomT をホイール／ピンチで変え、現在値 zoomC が毎フレーム
+         滑らかに追随するので、カクつかずに寄ったり引いたりできる。
+         下限0.5＝寄りすぎてクラゲが画面からはみ出し破綻しない範囲、
+         上限1.7＝引きすぎて水槽が小さくなりすぎない範囲に収める */
+      var zoomT = 1, zoomC = 1, camDistEff = 17;
+      var ZOOM_MIN = 0.5, ZOOM_MAX = 1.7;
+      function clampZoom(z) { return z < ZOOM_MIN ? ZOOM_MIN : (z > ZOOM_MAX ? ZOOM_MAX : z); }
       /* 画面の形に合わせた配置パラメータ（resize() が更新する）。
          縦向きスマホではクラゲの分布を横に圧縮して縦に広げ、カメラも引く。
          横長（PC）は従来どおり spreadX=1 で一切変えない */
@@ -2466,15 +2474,43 @@
       var dragging = false, dragMoved = 0, downX = 0, downY = 0, downT = 0, lastPX = 0, lastPY = 0;
       var raycaster = new THREE.Raycaster();
       var pointerNDC = new THREE.Vector2();
+      /* 押さえている指／ポインタを全部覚える：1本＝回転ドラッグ、
+         2本＝ピンチズーム。ピンチを挟んだ操作はタップ（つぶやき）とみなさない */
+      var activePtrs = new Map();
+      var pinching = false, pinchStartDist = 0, pinchStartZoom = 1, multiTouched = false;
+      function ptrDist() {
+        var pts = Array.from(activePtrs.values());
+        var ddx = pts[0].x - pts[1].x, ddy = pts[0].y - pts[1].y;
+        return Math.sqrt(ddx * ddx + ddy * ddy);
+      }
       canvas.addEventListener("pointerdown", function (e) {
-        dragging = true;
-        dragMoved = 0;
-        downX = lastPX = e.clientX;
-        downY = lastPY = e.clientY;
-        downT = performance.now();
+        activePtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
         try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+        if (activePtrs.size === 2) {
+          /* 2本目が触れたらピンチ開始：回転は止め、開始時点の指間距離と
+             ズーム倍率を基準にする */
+          pinching = true;
+          multiTouched = true;
+          dragging = false;
+          pinchStartDist = ptrDist();
+          pinchStartZoom = zoomT;
+        } else if (activePtrs.size === 1) {
+          dragging = true;
+          dragMoved = 0;
+          downX = lastPX = e.clientX;
+          downY = lastPY = e.clientY;
+          downT = performance.now();
+        }
       });
       canvas.addEventListener("pointermove", function (e) {
+        if (!activePtrs.has(e.pointerId)) return;
+        activePtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pinching && activePtrs.size === 2) {
+          /* 指を広げる＝近づく（距離倍率を下げる）、狭める＝引く */
+          var d = ptrDist();
+          if (pinchStartDist > 0 && d > 0) zoomT = clampZoom(pinchStartZoom * pinchStartDist / d);
+          return;
+        }
         if (!dragging) return;
         var dx = e.clientX - lastPX, dy = e.clientY - lastPY;
         lastPX = e.clientX; lastPY = e.clientY;
@@ -2484,10 +2520,28 @@
         if (tPitch > 0.55) tPitch = 0.55;
         if (tPitch < -0.18) tPitch = -0.18;
       });
-      function endPointer(e) {
-        if (!dragging) return;
+      function endPointer(e, cancelled) {
+        activePtrs.delete(e.pointerId);
+        if (pinching) {
+          if (activePtrs.size < 2) {
+            /* ピンチ終了：残った1本はその場から回転ドラッグとして引き継ぐ
+               （指の現在位置を基準にし直すので、視点が飛ばない） */
+            pinching = false;
+            if (activePtrs.size === 1) {
+              var rest = Array.from(activePtrs.values())[0];
+              dragging = true;
+              lastPX = rest.x; lastPY = rest.y;
+            } else {
+              dragging = false;
+            }
+          }
+          if (activePtrs.size === 0) multiTouched = false;
+          return;
+        }
+        if (activePtrs.size > 0) return;
+        if (!dragging) { multiTouched = false; return; }
         dragging = false;
-        if (dragMoved < 8 && performance.now() - downT < 500) {
+        if (!cancelled && !multiTouched && dragMoved < 8 && performance.now() - downT < 500) {
           pointerNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
           pointerNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
           raycaster.setFromCamera(pointerNDC, camera);
@@ -2496,9 +2550,18 @@
             speak(hits[0].object.userData.jelly);
           }
         }
+        multiTouched = false;
       }
-      canvas.addEventListener("pointerup", endPointer);
-      canvas.addEventListener("pointercancel", function () { dragging = false; });
+      canvas.addEventListener("pointerup", function (e) { endPointer(e, false); });
+      canvas.addEventListener("pointercancel", function (e) { endPointer(e, true); });
+      /* ホイールでズーム（PC）：上へ回す＝近づく、下へ回す＝引く。
+         倍率を指数で効かせるので、速く回しても少し回しても一定比率で
+         寄り引きし、段階的なカクつきにならない */
+      canvas.addEventListener("wheel", function (e) {
+        e.preventDefault();
+        var dy = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+        zoomT = clampZoom(zoomT * Math.exp(dy * 0.0012));
+      }, { passive: false });
 
       /* ---- ブルーム（発光を柔らかくにじませる） ---- */
       var composer = null;
@@ -2705,6 +2768,11 @@
       var visitor = null, visitEnd = 0, nextVisitAt = 15;
       function update(dt, t) {
         var i, j, st;
+        /* ズーム倍率を目標へ滑らかに寄せ、実効カメラ距離を更新する
+           （ドアップ訪問の寄せ具合もこの距離に連動させる） */
+        zoomC += (zoomT - zoomC) * Math.min(1, dt * 7);
+        if (Math.abs(zoomT - zoomC) < 0.0005) zoomC = zoomT;
+        camDistEff = camDist * zoomC;
         /* ブラックライトの遷移：目標へ滑らかに寄せ、照明と蛍光を追随させる */
         if (Math.abs(blTarget - blF) > 0.0005) {
           blF += (blTarget - blF) * Math.min(1, dt * 3.4);
@@ -2817,7 +2885,7 @@
               tmpFwd.copy(LOOK_AT).sub(camera.position).normalize();
               tmpRight.crossVectors(tmpFwd, UP_VEC).normalize();
               tmpDesired.copy(camera.position)
-                .addScaledVector(tmpFwd, Math.max(5.8, camDist * 0.4))
+                .addScaledVector(tmpFwd, Math.max(5.8, camDistEff * 0.4))
                 .addScaledVector(tmpRight, st.visitOff || 0);
               tmpDesired.y += 0.35;
               if (tmpDesired.distanceTo(camera.position) < 5.8) {
@@ -2945,9 +3013,9 @@
         yaw += (yawEff - yaw) * Math.min(1, dt * 4);
         pitch += (pitchEff - pitch) * Math.min(1, dt * 4);
         camera.position.set(
-          Math.sin(yaw) * Math.cos(pitch) * camDist,
-          0.4 + Math.sin(pitch) * camDist,
-          Math.cos(yaw) * Math.cos(pitch) * camDist
+          Math.sin(yaw) * Math.cos(pitch) * camDistEff,
+          0.4 + Math.sin(pitch) * camDistEff,
+          Math.cos(yaw) * Math.cos(pitch) * camDistEff
         );
         camera.lookAt(0, 0.2, 0);
       }
