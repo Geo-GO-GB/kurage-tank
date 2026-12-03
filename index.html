@@ -540,6 +540,7 @@
         z-index: 30;
         white-space: pre-wrap;
         word-break: break-word;
+        cursor: pointer;
       }
     </style>
   </head>
@@ -638,13 +639,61 @@
     (function () {
       "use strict";
       var errbox = document.getElementById("errbox");
-      window.addEventListener("error", function (e) {
+      /* エラー表示の仕分け: 共有シートのキャンセルや音声再開の中断など、
+         水槽の動作に影響しない「無害な中断」は画面に出さず記録だけ残す。
+         赤帯（#errbox）に出すのは、水槽が実際に動かなくなる致命的なものだけ */
+      function errNameOf(v) {
+        return v && typeof v === "object" && v.name ? String(v.name) : "";
+      }
+      function errMessageOf(v) {
+        if (v == null) return "";
+        if (typeof v === "string") return v;
+        if (typeof v === "object" && v.message) return String(v.message);
+        try { return String(v); } catch (e) { return ""; }
+      }
+      function isBenignInterruption(name, message) {
+        var text = (name + " " + (message || "")).toLowerCase();
+        if (!message) return true; /* 中身のない通知は表示する意味がない */
+        if (name === "AbortError") return true;
+        if (/abort|cancel/.test(text)) return true; /* 共有シート等のキャンセル */
+        if (text.indexOf("resizeobserver loop") !== -1) return true;
+        if (/^script error\.?$/.test(message.trim().toLowerCase())) return true; /* クロスオリジンの詳細なしエラー */
+        if (text.indexOf("share") !== -1) return true; /* 共有まわりの中断は水槽と無関係 */
+        if (name === "NotAllowedError" || name === "NotSupportedError") return true; /* 権限・ユーザー操作起因の中断 */
+        if (text.indexOf("interrupted by a call to pause") !== -1) return true;
+        if (text.indexOf("the play() request was interrupted") !== -1) return true;
+        return false;
+      }
+      var errShownFor = "";
+      function showErrbox(message) {
+        if (!message || errShownFor === message) return;
+        errShownFor = message;
         errbox.style.display = "block";
-        errbox.textContent = "エラーが発生しました: " + (e.message || e.type);
+        errbox.textContent = message;
+      }
+      /* 赤帯はタップ／クリックで消せる（残しておく必要がない場合用） */
+      errbox.addEventListener("click", function () {
+        errbox.style.display = "none";
+        errShownFor = "";
+      });
+      window.addEventListener("error", function (e) {
+        /* 画像・スクリプト等のリソース読み込みエラーは message を持たない別イベントなので対象外 */
+        if (!e.message) return;
+        if (isBenignInterruption(errNameOf(e.error), e.message)) {
+          if (window.console && console.warn) console.warn("benign interruption ignored:", e.message);
+          return;
+        }
+        showErrbox("エラーが発生しました: " + e.message);
       });
       window.addEventListener("unhandledrejection", function (e) {
-        errbox.style.display = "block";
-        errbox.textContent = "エラーが発生しました: " + (e.reason && e.reason.message ? e.reason.message : e.reason);
+        var name = errNameOf(e.reason);
+        var message = errMessageOf(e.reason);
+        if (isBenignInterruption(name, message)) {
+          e.preventDefault();
+          if (window.console && console.warn) console.warn("benign rejection ignored:", message || name);
+          return;
+        }
+        showErrbox("エラーが発生しました: " + (message || name || "不明なエラー"));
       });
 
       /* ============ つぶやき（自作原稿363件・13ジャンル） ============ */
@@ -2275,7 +2324,7 @@
       var btnMusic = document.getElementById("btn-music");
       btnMusic.addEventListener("click", function () {
         if (!audioCtx && !initAudio()) return;
-        if (audioCtx.state === "suspended") audioCtx.resume();
+        if (audioCtx.state === "suspended") { var rpM = audioCtx.resume(); if (rpM && rpM.catch) rpM.catch(function () {}); }
         musicOn = !musicOn;
         btnMusic.setAttribute("aria-pressed", musicOn ? "true" : "false");
         document.getElementById("ic-music-off").style.display = musicOn ? "none" : "";
@@ -2290,7 +2339,7 @@
       var btnSound = document.getElementById("btn-sound");
       btnSound.addEventListener("click", function () {
         if (!audioCtx && !initAudio()) return;
-        if (audioCtx.state === "suspended") audioCtx.resume();
+        if (audioCtx.state === "suspended") { var rpS = audioCtx.resume(); if (rpS && rpS.catch) rpS.catch(function () {}); }
         soundOn = !soundOn;
         btnSound.setAttribute("aria-pressed", soundOn ? "true" : "false");
         document.getElementById("ic-sound-off").style.display = soundOn ? "none" : "";
@@ -2339,7 +2388,8 @@
       document.getElementById("btn-full").addEventListener("click", function () {
         try {
           if (document.fullscreenElement) {
-            document.exitFullscreen();
+            var ep = document.exitFullscreen();
+            if (ep && ep.catch) ep.catch(function () {});
           } else if (document.documentElement.requestFullscreen) {
             var p = document.documentElement.requestFullscreen();
             if (p && p.catch) p.catch(function () {});
@@ -3021,6 +3071,7 @@
       }
 
       var errShown = false;
+      var renderErrStreak = 0;
       var lastFrameMs = 0;
       function animate() {
         requestAnimationFrame(animate);
@@ -3040,11 +3091,15 @@
           }
           if (composer) composer.render();
           else renderer.render(scene, camera);
+          renderErrStreak = 0;
         } catch (e) {
-          if (!errShown) {
+          /* 一過性の失敗や無害な中断では出さない。描画が連続して失敗し続ける
+             ときだけ「本当に止まった」エラーとして表示する */
+          if (isBenignInterruption(errNameOf(e), errMessageOf(e))) return;
+          renderErrStreak++;
+          if (!errShown && renderErrStreak >= 30) {
             errShown = true;
-            errbox.style.display = "block";
-            errbox.textContent = "描画中にエラーが発生しました: " + (e && e.message ? e.message : e);
+            showErrbox("描画中にエラーが発生しました: " + (e && e.message ? e.message : e));
           }
         }
       }
